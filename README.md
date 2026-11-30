@@ -31,8 +31,20 @@ powershell -ExecutionPolicy Bypass -File install.ps1 -GameDir "D:\path\to\Neverw
 **Undo:** double-click `uninstall.cmd`, or use Steam's *Verify integrity of
 game files*.
 
+### Manual install (copy one file)
+
+1. Download just `OpenAL32.dll` from [Releases](../../releases).
+2. Close Neverwinter Nights and open the game's `bin\win32` folder. On a
+   default Steam install that is
+   `C:\Program Files (x86)\Steam\steamapps\common\Neverwinter Nights\bin\win32`
+3. Rename the existing `OpenAL32.dll` to `OpenAL32.dll.original`.
+4. Copy the downloaded `OpenAL32.dll` into the folder.
+
+To undo, delete the new `OpenAL32.dll` and rename the original back. Leave
+`soft_oal.dll` alone; the game doesn't load it.
+
 **Game updates:** a Steam update or file verification puts the original DLL
-back. Run `install.cmd` again afterwards.
+back. Install again afterwards.
 
 The DLL isn't code-signed, so Windows SmartScreen or antivirus may warn about
 it. You can check the download against the SHA-256 in the release notes, or

@@ -1,0 +1,311 @@
+diff --git a/alc/alc.cpp b/alc/alc.cpp
+index 321b185..35308aa 100644
+--- a/alc/alc.cpp
++++ b/alc/alc.cpp
+@@ -35,6 +35,8 @@
+ #include <bitset>
+ #include <cctype>
+ #include <chrono>
++#include <condition_variable>
++#include <thread>
+ #include <climits>
+ #include <cmath>
+ #include <csignal>
+@@ -827,6 +829,209 @@ void ProbeCaptureDeviceList()
+     }
+ }
+ 
++/************************************************
++ * Follow-default-device (local patch for apps that never call
++ * alcReopenDeviceSOFT themselves, e.g. Neverwinter Nights: EE).
++ *
++ * A playback device opened as "the default device" is moved to the new
++ * system default whenever the backend reports a default-device change. The
++ * backend's notification thread only flags the change; the actual reopen
++ * happens on a separate worker thread, since ALC calls aren't allowed from
++ * the notification thread (alcReopenDeviceSOFT would deadlock there).
++ *
++ * Disable with [general] follow-default-device = false in alsoft.ini, or
++ * the environment variable ALSOFT_FOLLOW_DEFAULT=0.
++ ************************************************/
++struct FollowState {
++    std::mutex mMutex;
++    std::condition_variable mCond;
++    bool mPending{false};
++    bool mStarted{false};
++    /* Followed devices, with the attribute list (0-terminated, possibly just
++     * {0}) the app last applied to each, replayed on reopen.
++     */
++    std::vector<std::pair<ALCdevice*,std::vector<ALCint>>> mDevices;
++};
++/* Intentionally leaked so the detached worker never sees it destroyed. */
++auto GetFollowState() -> FollowState&
++{
++    static auto *state = new FollowState{};
++    return *state;
++}
++
++thread_local bool tInFollowWorker{false};
++
++auto FollowDefaultEnabled() -> bool
++{
++    static auto const enabled = []
++    {
++        if(auto const envval = al::getenv("ALSOFT_FOLLOW_DEFAULT"))
++            return !(*envval == "0" || al::case_compare(*envval, "false"sv) == 0
++                || al::case_compare(*envval, "no"sv) == 0);
++        return GetConfigValueBool({}, {}, "follow-default-device"sv, true);
++    }();
++    return enabled;
++}
++
++/* Returns the current system default playback device name (with prefix),
++ * re-probing the device list, and whether the given device currently is on
++ * that device and connected. Empty optional if the device no longer exists.
++ */
++auto FollowCheckDevice(ALCdevice *device) -> std::optional<bool>
++{
++    auto listlock = std::lock_guard{ListLock};
++    auto const iter = std::ranges::lower_bound(DeviceList, device);
++    if(iter == DeviceList.end() || *iter != device)
++        return std::nullopt;
++
++    ProbeAllDevicesList();
++    if(alcAllDevicesArray.empty())
++        return true; /* Nothing to move to. */
++
++    auto const &defname = alcAllDevicesArray.front();
++    auto const connected = (*iter)->Connected.load(std::memory_order_relaxed);
++    auto const same = (*iter)->mDeviceName == defname;
++    TRACE("Follow-default: device {} is \"{}\" ({}), default is \"{}\"", voidp{device},
++        (*iter)->mDeviceName, connected ? "connected" : "disconnected", defname);
++    return same && connected;
++}
++
++void FollowWorker()
++{
++    tInFollowWorker = true;
++    auto &state = GetFollowState();
++    auto lock = std::unique_lock{state.mMutex};
++    while(true)
++    {
++        state.mCond.wait(lock, [&state]{ return state.mPending; });
++
++        /* Let a burst of notifications settle, and give a freshly
++         * (re)connected endpoint a moment to become usable.
++         */
++        state.mPending = false;
++        lock.unlock();
++        std::this_thread::sleep_for(std::chrono::milliseconds{400});
++        lock.lock();
++        if(state.mPending)
++            continue;
++
++        static constexpr auto retryDelays = std::array{0, 500, 1000, 2000, 4000};
++        for(auto const delay : retryDelays)
++        {
++            if(delay > 0)
++            {
++                /* Stop retrying if a newer change came in; it restarts us. */
++                if(state.mCond.wait_for(lock, std::chrono::milliseconds{delay},
++                    [&state]{ return state.mPending; }))
++                    break;
++            }
++
++            auto devices = state.mDevices;
++            lock.unlock();
++
++            auto allok = true;
++            for(auto &[device, attrs] : devices)
++            {
++                auto const ok = FollowCheckDevice(device);
++                if(!ok || *ok) continue;
++
++                WARN("Follow-default: reopening device {} on the new default output",
++                    voidp{device});
++                auto const *attrptr = (attrs.size() > 1) ? attrs.data() : nullptr;
++                if(alcReopenDeviceSOFT(device, nullptr, attrptr))
++                {
++                    if(auto const now = FollowCheckDevice(device); now && !*now)
++                        allok = false; /* Reopened, but not usable yet. */
++                }
++                else
++                {
++                    WARN("Follow-default: reopen failed, will retry");
++                    allok = false;
++                }
++            }
++
++            lock.lock();
++            if(allok) break;
++        }
++    }
++}
++
++void FollowAddDevice(ALCdevice *device)
++{
++    if(!FollowDefaultEnabled())
++        return;
++
++    auto &state = GetFollowState();
++    auto lock = std::lock_guard{state.mMutex};
++    if(std::ranges::find(state.mDevices, device, &decltype(state.mDevices)::value_type::first)
++        == state.mDevices.end())
++        state.mDevices.emplace_back(device, std::vector<ALCint>{0});
++    TRACE("Follow-default: following default output for device {}", voidp{device});
++
++    if(!state.mStarted)
++    {
++#ifdef _WIN32
++        /* Pin this DLL so the detached worker can never outlive its code. */
++        auto pinned = HMODULE{};
++        std::ignore = GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
++            | GET_MODULE_HANDLE_EX_FLAG_PIN,
++            reinterpret_cast<LPCWSTR>(&FollowWorker), /* NOLINT */
++            &pinned);
++#endif
++        try {
++            std::thread{FollowWorker}.detach();
++            state.mStarted = true;
++        }
++        catch(std::exception &e) {
++            ERR("Follow-default: failed to start worker: {}", e.what());
++        }
++    }
++}
++
++void FollowRemoveDevice(ALCdevice *device)
++{
++    auto &state = GetFollowState();
++    auto lock = std::lock_guard{state.mMutex};
++    std::erase_if(state.mDevices, [device](auto const &entry){ return entry.first == device; });
++}
++
++void FollowSaveAttrs(ALCdevice *device, ALCint const *attribs)
++{
++    auto &state = GetFollowState();
++    auto lock = std::lock_guard{state.mMutex};
++    auto const iter = std::ranges::find(state.mDevices, device,
++        &decltype(state.mDevices)::value_type::first);
++    if(iter == state.mDevices.end())
++        return;
++
++    iter->second.clear();
++    if(attribs)
++    {
++        /* NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic) */
++        for(auto *attr = attribs;attr[0] != 0;attr += 2)
++        {
++            iter->second.emplace_back(attr[0]);
++            iter->second.emplace_back(attr[1]);
++        }
++        /* NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic) */
++    }
++    iter->second.emplace_back(0);
++}
++
++void FollowNotifyChange() noexcept
++{
++    try {
++        auto &state = GetFollowState();
++        auto lock = std::lock_guard{state.mMutex};
++        if(state.mDevices.empty())
++            return;
++        state.mPending = true;
++        state.mCond.notify_all();
++    }
++    catch(...) {
++    }
++}
++
+ 
+ struct AttributePair { ALCint attribute; ALCint value; };
+ static_assert(sizeof(AttributePair) == sizeof(int)*2);
+@@ -2792,6 +2997,7 @@ try {
+         dev->setError(err);
+         return nullptr;
+     }
++    FollowSaveAttrs(device, attrList);
+ 
+     auto ctxflags = ContextFlagBitset{0};
+     for(auto const [attrparam, attrvalue] : attrSpan)
+@@ -3089,6 +3295,8 @@ try {
+             [](gsl::not_null<al::Device*> &dev) { return std::to_address(dev); });
+         DeviceList.emplace(iter, device.get());
+     }
++    if(devname.empty())
++        FollowAddDevice(device.get());
+ 
+     TRACE("Created device {}, \"{}\"", voidp{device.get()}, device->mDeviceName);
+     return device.release();
+@@ -3127,6 +3335,7 @@ ALC_API auto ALC_APIENTRY alcCloseDevice(ALCdevice *device) noexcept -> ALCboole
+      */
+     auto dev = DeviceRef{*iter};
+     DeviceList.erase(iter);
++    FollowRemoveDevice(device);
+ 
+     auto statelock = std::unique_lock{dev->StateLock};
+     if(dev->mDeviceState == DeviceState::Playing)
+@@ -3634,6 +3843,7 @@ try {
+         dev->mDeviceState = DeviceState::Configured;
+     }
+ 
++    FollowSaveAttrs(device, attribs);
+     return ResetDeviceParams(al::get_not_null(dev), SpanFromAttributeList(attribs)) ? ALC_TRUE
+         : ALC_FALSE;
+ }
+@@ -3709,6 +3919,17 @@ try {
+         return ALC_FALSE;
+     }
+     listlock.unlock();
++    if(!tInFollowWorker)
++    {
++        /* The app moved the device itself; follow only if it chose default. */
++        if(devname.empty())
++        {
++            FollowAddDevice(device);
++            FollowSaveAttrs(device, attribs);
++        }
++        else
++            FollowRemoveDevice(device);
++    }
+     dev->mDeviceName = std::string{GetDevicePrefix()}+newbackend->mDeviceName;
+     dev->Backend = std::move(newbackend);
+     dev->mDeviceState = DeviceState::Unprepared;
+@@ -3799,3 +4020,8 @@ FORCE_ALIGN auto ALC_APIENTRY alcEventIsSupportedSOFT(ALCenum eventType, ALCenum
+     return ALC_FALSE;
+ }
+ DefineAlcAlias(alcEventIsSupportedSOFT)
++
++
++/* Local patch: called by alc::Event() from the backend's notification thread. */
++void alc::FollowDefaultNotify() noexcept
++{ FollowNotifyChange(); }
+diff --git a/alc/events.cpp b/alc/events.cpp
+index c286ad2..99fc714 100644
+--- a/alc/events.cpp
++++ b/alc/events.cpp
+@@ -59,6 +59,9 @@ auto GetEventType(ALCenum const type) -> std::optional<EventType>
+ void Event(EventType const eventType, DeviceType const deviceType, ALCdevice *const device,
+     std::string_view const message) noexcept
+ {
++    if(eventType == EventType::DefaultDeviceChanged && deviceType == DeviceType::Playback)
++        FollowDefaultNotify();
++
+     auto eventlock = std::unique_lock{EventMutex};
+     if(EventCallback && gEventsEnabled.test(eventType))
+         EventCallback(EnumFromEventType(eventType), al::to_underlying(deviceType), device,
+diff --git a/alc/events.h b/alc/events.h
+index f3a2dcd..38edf09 100644
+--- a/alc/events.h
++++ b/alc/events.h
+@@ -40,6 +40,9 @@ inline void *EventUserPtr{};
+ 
+ void Event(EventType eventType, DeviceType deviceType, ALCdevice *device, std::string_view message) noexcept;
+ 
++/* Local patch: wakes the follow-default-device worker in alc.cpp. */
++void FollowDefaultNotify() noexcept;
++
+ inline void Event(EventType eventType, DeviceType deviceType, std::string_view message) noexcept
+ { Event(eventType, deviceType, nullptr, message); }
+ 

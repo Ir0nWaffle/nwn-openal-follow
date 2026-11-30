@@ -1,0 +1,6 @@
+# Toolchain for cross-compiling the 64-bit Windows OpenAL32.dll on Linux.
+FROM debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      cmake ninja-build patch g++-mingw-w64-x86-64-posix binutils-mingw-w64-x86-64 \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /work
